@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flute breath meter</title>
+<style>
+:root{--bg:#eef3ee;--fg:#172b22;--line:#a9bcae;--cane:#8a5a12;--ok:#17663f;--bad:#a8321f}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10201a;--fg:#e6efe8;--line:#3c5547;--cane:#e0ae55;--ok:#6fd39a;--bad:#ff8d78}}
+body{margin:0 auto;max-width:480px;padding:20px;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;text-align:center}
+h1{font-size:1.2rem}
+#time{font-size:5rem;font-variant-numeric:tabular-nums;color:var(--cane)}
+#note{font-size:2.5rem}
+#status{min-height:1.5em;font-weight:600}
+canvas{width:100%;height:160px;border:1px solid var(--line);border-radius:8px}
+button{font:inherit;padding:14px 36px;border:0;border-radius:30px;background:var(--fg);color:var(--bg);margin:14px}
+li{border-bottom:1px solid var(--line);padding:6px}
+ol{padding:0;list-style-position:inside}
+</style>
+</head>
+<body>
+<h1>Flute breath meter</h1>
+<p><label>Your Sa <select id="sa" style="font:inherit"></select></label></p>
+<div>Holding for</div>
+<div id="time">0.0 s</div>
+<div id="note">–</div>
+<div id="hz" style="font-size:2rem;color:var(--cane)">0 Hz</div>
+<p id="status">Press start, then blow a long note.</p>
+<canvas id="graph" width="440" height="160" aria-label="Pitch drift graph"></canvas>
+<button id="btn">Start</button>
+<p>Graph: middle line is your starting pitch; top and bottom are 50 cents sharp and flat.</p>
+<ol id="log" reversed></ol>
+<script>
+const $=id=>document.getElementById(id), g=$('graph').getContext('2d');
+let ctx,stream,an,buf,raf,note=null;
+
+function detect(x,rate){
+  let rms=0; for(const v of x) rms+=v*v;
+  if(Math.sqrt(rms/x.length)<0.01) return 0;
+  const min=Math.floor(rate/2500), max=Math.ceil(rate/180), W=x.length-max;
+  const d=[1]; let sum=0;
+  for(let t=1;t<=max;t++){
+    let s=0; for(let i=0;i<W;i++){const e=x[i]-x[i+t]; s+=e*e;}
+    sum+=s; d[t]=sum?s*t/sum:1;
+  }
+  for(let t=Math.max(min,2);t<max;t++){
+    if(d[t]<0.15){
+      while(t+1<max && d[t+1]<d[t]) t++;
+      const a=d[t-1],b=d[t],c=d[t+1], k=a-2*b+c;
+      return rate/(t+(k?(a-c)/(2*k):0));
+    }
+  }
+  return 0;
+}
+const N=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const S=['Sa','Re komal','Re','Ga komal','Ga','Ma','Ma tivra','Pa','Dha komal','Dha','Ni komal','Ni'];
+N.forEach((n,i)=>$('sa').add(new Option(n,i)));
+$('sa').value=4;
+function sargam(f){
+  const m=Math.round(69+12*Math.log2(f/440));
+  return S[(m-$('sa').value+120)%12];
+}
+function name(f){
+  const m=Math.round(69+12*Math.log2(f/440));
+  return N[m%12]+(Math.floor(m/12)-1);
+}
+function draw(){
+  const css=getComputedStyle(document.documentElement);
+  g.clearRect(0,0,440,160);
+  g.strokeStyle=css.getPropertyValue('--line'); g.lineWidth=1;
+  g.beginPath(); g.moveTo(0,80); g.lineTo(440,80); g.stroke();
+  if(!note) return;
+  g.strokeStyle=css.getPropertyValue('--cane'); g.lineWidth=3; g.beginPath();
+  const p=note.cents.slice(-220);
+  p.forEach((c,i)=>g.lineTo(i*2,80-Math.max(-50,Math.min(50,c))*1.5));
+  g.stroke();
+}
+function finish(){
+  if(note && note.base){
+    const secs=(note.last-note.start)/1000;
+    if(secs>0.5){
+      const steady=Math.round(100*note.cents.filter(c=>Math.abs(c)<=15).length/note.cents.length);
+      const li=document.createElement('li');
+      li.textContent=`${sargam(note.base)} (${name(note.base)}), ${note.base.toFixed(1)} Hz: held ${secs.toFixed(1)} s, steady ${steady}% of the time`;
+      $('log').prepend(li);
+    }
+  }
+  note=null;
+}
+function tick(){
+  an.getFloatTimeDomainData(buf);
+  const f=detect(buf,ctx.sampleRate), now=performance.now();
+  if(f){
+    // a jump of more than 80 cents means a new note
+    if(note && note.base && Math.abs(1200*Math.log2(f/note.base))>80) finish();
+    if(!note) note={start:now,first:[],base:0,cents:[]};
+    note.last=now;
+    $('time').textContent=((now-note.start)/1000).toFixed(1)+' s';
+    $('note').textContent=`${sargam(f)} (${name(f)})`;
+    $('hz').textContent=f.toFixed(1)+' Hz';
+    if(!note.base){
+      note.first.push(f);
+      if(note.first.length>=10) note.base=[...note.first].sort((a,b)=>a-b)[5];
+      $('status').textContent='Listening…';
+    } else {
+      const c=1200*Math.log2(f/note.base);
+      note.cents.push(c);
+      $('status').textContent=Math.abs(c)<=15?'Steady':c>0?'Pitch going up':'Pitch going down';
+      $('status').style.color=Math.abs(c)<=15?'var(--ok)':'var(--bad)';
+    }
+    draw();
+  } else if(note && now-note.last>300){
+    finish();
+    $('status').textContent='Breath ended. Blow again.';
+    $('status').style.color='';
+  }
+  raf=requestAnimationFrame(tick);
+}
+function stop(){
+  cancelAnimationFrame(raf); finish();
+  stream.getTracks().forEach(t=>t.stop()); ctx.close(); stream=null;
+  $('btn').textContent='Start'; $('status').textContent='Stopped.'; $('status').style.color='';
+}
+$('btn').onclick=async()=>{
+  if(stream) return stop();
+  $('btn').disabled=true;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    ctx=new AudioContext(); await ctx.resume();
+    an=ctx.createAnalyser(); an.fftSize=2048; buf=new Float32Array(2048);
+    ctx.createMediaStreamSource(stream).connect(an);
+    $('btn').textContent='Stop'; $('status').textContent='Blow a long note.';
+    tick();
+  }catch(e){
+    $('status').textContent='Microphone blocked. Open this page in Chrome or Safari and allow the mic.';
+  }
+  $('btn').disabled=false;
+};
+draw();
+</script>
+</body>
+</html>
